@@ -263,7 +263,7 @@ div.file-contents {
     background-color: var(--offwhite);
     font-size: 1rem;
     overflow: visible;
-    padding: 0 0.5em 0 0.5em;
+    padding: 0 5em 0 5em;
 }
 div.commit-page, div.branch-page, div.tag-page {
     background-color: var(--offwhite);
@@ -346,6 +346,7 @@ table.links td.value {
 div.file-contents pre {
     background-color: var(--offerwhite);
     padding: 0.2em 0.5em 0.2em 0.5em;
+    overflow: scroll;
 }
 div.file-contents table {
     border-collapse: true;
