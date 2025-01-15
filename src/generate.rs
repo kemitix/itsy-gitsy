@@ -236,19 +236,13 @@ impl GitsyGenerator {
     }
 
     #[cfg(feature = "markdown")]
-    fn parse_markdown(contents: &str, theme: &str) -> String {
+    fn parse_markdown(contents: &str) -> String {
         let mut options = Options::empty();
         options.insert(Options::ENABLE_STRIKETHROUGH);
         options.insert(Options::ENABLE_TABLES);
         let parser = MdParser::new_ext(contents, options);
-        let events: Vec<pulldown_cmark::Event> = parser.into_iter().collect();
-        #[cfg(any(feature = "highlight", feature = "highlight_fast"))]
-        let events = match highlight_pulldown::highlight_with_theme(events.clone().into_iter(), theme) {
-            Ok(e) => e,
-            _ => events,
-        };
         let mut html_output: String = String::with_capacity(contents.len() * 3 / 2);
-        html::push_html(&mut html_output, events.into_iter());
+        html::push_html(&mut html_output, parser);
         html_output
     }
 
@@ -286,11 +280,7 @@ impl GitsyGenerator {
                         #[cfg(feature = "markdown")]
                         Some(x) if settings.render_markdown.unwrap_or(false) && x == "md" => {
                             loudest!(" - rendering Markdown in {}", path.display());
-                            let theme = settings
-                                .syntax_highlight_theme
-                                .as_deref()
-                                .unwrap_or("base16-ocean.dark");
-                            let (cstr, rendered, pre) = (GitsyGenerator::parse_markdown(&cstr, &theme), true, false);
+                            let (cstr, rendered, pre) = (GitsyGenerator::parse_markdown(&cstr), true, false);
                             (cstr, rendered, pre)
                         }
                         #[cfg(any(feature = "highlight", feature = "highlight_fast"))]
