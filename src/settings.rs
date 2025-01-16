@@ -21,7 +21,7 @@
  * along with Itsy-Gitsy.  If not, see <http://www.gnu.org/licenses/>.
  */
 use crate::git::GitRepo;
-use crate::util::SafePathVar;
+use crate::util::{GitsyError, GitsyErrorKind, SafePathVar};
 use crate::{error, louder};
 use clap::Parser;
 use git2::Repository;
@@ -276,7 +276,53 @@ impl GitsySettingsOutputs {
         }
     }
 
-    pub fn asset<P: AsRef<Path>>(&self, asset: &P, parsed_repo: Option<&GitRepo>, repo: Option<&Repository>) -> PathBuf {
+    pub fn asset_contents<P: AsRef<Path>>(&self, asset: &P,
+                                          parsed_repo: Option<&GitRepo>,
+                                          repo: Option<&Repository>) -> Result<Vec<u8>, GitsyError> {
+        let tmpl_path = asset.as_ref().to_path_buf();
+        let asset_path = substitute_path_vars(&tmpl_path, parsed_repo, Some(self));
+
+        // try to get a copy of the file contents from the git repo
+        match parsed_repo {
+            Some(p_repo) => {
+                match p_repo.all_files.iter().find(|f| f.path == asset_path.to_string_lossy()) {
+                    Some(f) => {
+                        match repo {
+                            Some(repo) => {
+                                let oid = git2::Oid::from_str(&f.id)?;
+                                // the only happy path is if the repo exists, the file exists, and
+                                // the contents load.
+                                Ok(repo.find_blob(oid)?.content().to_owned())
+                            },
+                            None => {
+                                Err(GitsyError::kind(
+                                    GitsyErrorKind::Settings,
+                                    Some(&format!(
+                                        "ERROR: not provided git repo for asset file: {}",
+                                        asset.as_ref().to_string_lossy()
+                                    ))))
+                            }
+                        }
+                    },
+                    _ => {
+                        Err(GitsyError::kind(
+                            GitsyErrorKind::Settings,
+                            Some(&format!(
+                                "ERROR: could not find repo asset file: {}",
+                                asset.as_ref().to_string_lossy()
+                            ))))
+                    }
+                }
+            },
+            None => {
+                Err(GitsyError::kind(
+                    GitsyErrorKind::Settings,
+                    Some("ERROR: requested per-repo asset file without a repo.")))
+            }
+        }
+    }
+
+    pub fn asset_path<P: AsRef<Path>>(&self, asset: &P, parsed_repo: Option<&GitRepo>, repo: Option<&Repository>) -> PathBuf {
         let tmpl_path = asset.as_ref().to_path_buf();
         let asset_path = substitute_path_vars(&tmpl_path, parsed_repo, Some(self));
         let full_path = match repo {

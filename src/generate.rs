@@ -996,26 +996,49 @@ impl GitsyGenerator {
             Some(repo_desc) => {
                 let parsed_repo = parsed_repo.expect("ERROR: attempted to fill repo assets without a repository");
                 let repo = repo.expect("ERROR: attempted to fill repo assets without a repository");
-                //let repo_path = repo.path().to_str().expect("ERROR: repository has no path!");
                 if repo_desc.asset_files.is_some() {
                     let target_dir = self.settings.outputs.repo_assets::<GitFile>(Some(&parsed_repo), None);
                     for src_file in repo_desc.asset_files.as_ref().unwrap() {
-                        let src_file = self.settings.outputs.asset(src_file, Some(parsed_repo), Some(repo));
+                        // Read the asset file contents from the git repo
+                        let src_file = PathBuf::from(src_file);
+                        let src_contents = self.settings.outputs
+                            .asset_contents(&src_file, Some(parsed_repo), Some(repo))?;
+
+                        // Determine the output path
                         let mut dst_file = PathBuf::from(&target_dir);
-                        dst_file.push(src_file.file_name().expect(&format!(
-                            "Failed to copy repo asset file: {} ({})",
-                            src_file.display(),
-                            repo_desc.name.as_deref().unwrap_or_default()
-                        )));
-                        std::fs::copy(&src_file, &dst_file).expect(&format!(
-                            "Failed to copy repo asset file: {} ({})",
-                            src_file.display(),
-                            repo_desc.name.as_deref().unwrap_or_default()
-                        ));
+                        let basename = src_file.file_name()
+                            .ok_or(GitsyError::kind(
+                                GitsyErrorKind::Settings,
+                                Some(&format!(
+                                    "ERROR: repo asset file missing filename: {}",
+                                    src_file.display()
+                                ))))?;
+                        dst_file.push(basename);
+
+                        // Open destination file for writing
+                        let mut file = File::create(&dst_file)
+                            .map_err(|e| GitsyError::sourced_kind(
+                                GitsyErrorKind::Settings,
+                                Some(&format!(
+                                    "ERROR: unable to open repo asset file for writing: {}",
+                                    dst_file.display()
+                                )),
+                                e))?;
+
+                        // Write to disk
+                        file.write(&src_contents)
+                            .map_err(|e| GitsyError::sourced_kind(
+                                GitsyErrorKind::Settings,
+                                Some(&format!(
+                                    "ERROR: unable to write repo asset file: {}",
+                                    dst_file.display()
+                                )),
+                                e))?;
+
                         if let Ok(meta) = std::fs::metadata(dst_file) {
                             bytes += meta.len() as usize;
                         }
-                        loud!(" - copied asset: {}", src_file.display());
+                        loud!(" - copied repo asset: {}", src_file.display());
                     }
                 }
             }
@@ -1023,7 +1046,7 @@ impl GitsyGenerator {
                 if self.settings.asset_files.is_some() {
                     let target_dir = self.settings.outputs.global_assets::<GitFile>(None, None);
                     for src_file in self.settings.asset_files.as_ref().unwrap() {
-                        let src_file = self.settings.outputs.asset(src_file, None, None);
+                        let src_file = self.settings.outputs.asset_path(src_file, None, None);
                         let mut dst_file = PathBuf::from(&target_dir);
                         dst_file.push(
                             src_file
@@ -1035,7 +1058,7 @@ impl GitsyGenerator {
                         if let Ok(meta) = std::fs::metadata(dst_file) {
                             bytes += meta.len() as usize;
                         }
-                        loud!(" - copied asset: {}", src_file.display());
+                        loud!(" - copied global asset: {}", src_file.display());
                     }
                 }
             }
