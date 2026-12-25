@@ -107,7 +107,7 @@
     <th>Author</th>
     <th>Date</th>
   </tr>
-  {% for entry in tags | sort(attribute="ts_utc") | reverse -%}
+  {% for entry in tags -%}
   {% if loop.index0 < 10  -%}
   <tr class="tag">
     <td class="name"><a href="tag/{{entry.full_hash}}.html">{{entry.ref_name}}</a></td>

@@ -361,7 +361,6 @@ pub fn parse_repo(
     let mut tags: Vec<GitObject> = vec![];
     let mut commits: BTreeMap<String, GitObject> = BTreeMap::new();
     let mut branch_count = 0;
-    let mut tag_count = 0;
     let branch_name = settings.branch.as_deref().unwrap_or("master");
     let branch_obj = repo.revparse_single(branch_name)?;
 
@@ -565,10 +564,7 @@ pub fn parse_repo(
     loud!(" - parsed {} branches", branch_count);
 
     loudest!(" - Parsing tags:");
-    for tag in repo.tag_names(None)?.iter().rev() {
-        if tag_count >= settings.limit_tags.unwrap_or(usize::MAX) {
-            break;
-        }
+    for tag in repo.tag_names(None)?.iter() {
         let tag = tag.unwrap_or("[unnamed]");
         let obj = repo.revparse_single(tag)?;
         let full_hash = obj.id().to_string();
@@ -576,14 +572,31 @@ pub fn parse_repo(
         let commit = match repo.find_tag(obj.id()) {
             Ok(c) => c,
             Err(_e) => {
-                error!("WARNING: tag commit not found for tag: {}", obj.id().to_string());
-                tags.push(GitObject {
-                    full_hash,
-                    short_hash,
-                    ref_name: Some(tag.to_string()),
-                    ..Default::default()
-                });
-                tag_count += 1;
+                // A lightweight tag has no tag object.  Like `git tag
+                // --sort=creatordate`, date it by its commit.
+                match repo.find_commit(obj.id()) {
+                    Ok(c) => {
+                        loudest!("   + {} {} (lightweight)", full_hash, tag);
+                        tags.push(GitObject {
+                            full_hash,
+                            short_hash,
+                            ts_utc: c.committer().when().seconds(),
+                            ts_offset: (c.committer().when().offset_minutes() as i64) * 60,
+                            ref_name: Some(tag.to_string()),
+                            tagged_id: Some(c.id().to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    Err(_e) => {
+                        error!("WARNING: tag commit not found for tag: {}", obj.id().to_string());
+                        tags.push(GitObject {
+                            full_hash,
+                            short_hash,
+                            ref_name: Some(tag.to_string()),
+                            ..Default::default()
+                        });
+                    }
+                }
                 continue;
             }
         };
@@ -612,8 +625,13 @@ pub fn parse_repo(
             summary,
             ..Default::default()
         });
-        tag_count += 1;
     }
+    // Newest first, then reverse name order on a tie, as `git tag
+    // --sort=-creatordate`.  Sort before the limit, so the limit keeps
+    // the newest tags.
+    tags.sort_by(|a, b| b.ts_utc.cmp(&a.ts_utc).then_with(|| b.ref_name.cmp(&a.ref_name)));
+    tags.truncate(settings.limit_tags.unwrap_or(usize::MAX));
+    let tag_count = tags.len();
     loud!(" - parsed {} tags", tag_count);
 
     let mut root_files: Vec<GitFile> = vec![];
@@ -822,4 +840,128 @@ pub fn parse_commit(
         diff: commit_diff,
     };
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{Oid, Signature, Time};
+    use std::fs;
+
+    struct TestRepo {
+        dir: PathBuf,
+        repo: Repository,
+    }
+
+    impl TestRepo {
+        fn new(test_name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("itsy-gitsy-{}-{}", test_name, std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let repo = Repository::init(&dir).expect("init test repo");
+            TestRepo { dir, repo }
+        }
+
+        fn commit(&self, author_ts: i64, committer_ts: i64, committer_offset_minutes: i32) -> Oid {
+            let tree = self
+                .repo
+                .treebuilder(None)
+                .expect("tree builder")
+                .write()
+                .expect("write tree");
+            let tree = self.repo.find_tree(tree).expect("find tree");
+            let author = Signature::new("Author", "author@example.com", &Time::new(author_ts, 0)).expect("author");
+            let committer = Signature::new(
+                "Committer",
+                "committer@example.com",
+                &Time::new(committer_ts, committer_offset_minutes),
+            )
+            .expect("committer");
+            let parents: Vec<git2::Commit> = match self.repo.head() {
+                Ok(head) => vec![head.peel_to_commit().expect("head commit")],
+                Err(_) => vec![],
+            };
+            let parents: Vec<&git2::Commit> = parents.iter().collect();
+            self.repo
+                .commit(
+                    Some("refs/heads/master"),
+                    &author,
+                    &committer,
+                    "commit",
+                    &tree,
+                    &parents,
+                )
+                .expect("commit")
+        }
+
+        fn annotated_tag(&self, name: &str, commit: Oid, tagger_ts: i64) {
+            let target = self.repo.find_object(commit, None).expect("tag target");
+            let tagger = Signature::new("Tagger", "tagger@example.com", &Time::new(tagger_ts, 0)).expect("tagger");
+            self.repo
+                .tag(name, &target, &tagger, "release", false)
+                .expect("annotated tag");
+        }
+
+        fn lightweight_tag(&self, name: &str, commit: Oid) {
+            let target = self.repo.find_object(commit, None).expect("tag target");
+            self.repo
+                .tag_lightweight(name, &target, false)
+                .expect("lightweight tag");
+        }
+
+        fn parse(&self, settings: GitsySettingsRepo) -> GitRepo {
+            parse_repo(&self.repo, "demo", &settings, GitsyMetadata::default()).expect("parse repo")
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn tag_names(parsed: &GitRepo) -> Vec<&str> {
+        parsed
+            .tags
+            .iter()
+            .map(|t| t.ref_name.as_deref().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn tags_sort_newest_first_with_name_tie_break_before_limit_tags() {
+        let test_repo = TestRepo::new("tag-order");
+        let c1 = test_repo.commit(1000, 1000, 0);
+        let c2 = test_repo.commit(2000, 2000, 0);
+        let c3 = test_repo.commit(3000, 3000, 0);
+        test_repo.annotated_tag("v1.0", c1, 1500);
+        test_repo.lightweight_tag("v0.9", c2);
+        test_repo.annotated_tag("v2.0", c1, 2000);
+        test_repo.lightweight_tag("v10.0", c3);
+
+        let parsed = test_repo.parse(GitsySettingsRepo::default());
+        assert_eq!(tag_names(&parsed), vec!["v10.0", "v2.0", "v0.9", "v1.0"]);
+
+        let limited = test_repo.parse(GitsySettingsRepo {
+            limit_tags: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(tag_names(&limited), vec!["v10.0", "v2.0"]);
+    }
+
+    #[test]
+    fn lightweight_tag_takes_committer_date_and_links_to_its_commit() {
+        let test_repo = TestRepo::new("lightweight-tag");
+        let commit = test_repo.commit(500, 1000, 60);
+        test_repo.lightweight_tag("light", commit);
+
+        let parsed = test_repo.parse(GitsySettingsRepo::default());
+        let tag = &parsed.tags[0];
+        assert_eq!(tag.ref_name.as_deref(), Some("light"));
+        assert_eq!(tag.ts_utc, 1000);
+        assert_eq!(tag.ts_offset, 3600);
+        assert_eq!(tag.tagged_id.as_deref(), Some(commit.to_string().as_str()));
+        assert!(parsed.commit_ids.contains(&commit.to_string()));
+        assert_eq!(tag.author.name, None);
+        assert_eq!(tag.message, None);
+    }
 }

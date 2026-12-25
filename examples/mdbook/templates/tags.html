@@ -2,6 +2,6 @@
 
 | Tag | Hash | Summary |
 | --- | --- | --- |
-{% for entry in tags | sort(attribute="ts_utc") | reverse -%}
+{% for entry in tags -%}
 | {{entry.ref_name}} | {{entry.short_hash}} | ({{entry.summary}}) |
 {% endfor -%}
