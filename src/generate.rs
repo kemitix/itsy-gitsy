@@ -24,11 +24,11 @@ use crate::{
     error,
     git::{dir_listing, parse_repo, GitFile, GitObject, GitRepo, GitsyMetadata},
     loud, louder, loudest, normal, normal_noln,
-    settings::{GitsyCli, GitsyRepoDescriptions, GitsySettings, GitsySettingsRepo},
+    settings::{GitsyCli, GitsyRepoDescriptions, GitsySettings, GitsySettingsOutputs, GitsySettingsRepo},
     template::{
         DirFilter, FileFilter, HexFilter, MaskFilter, OctFilter, Pagination, TsDateFn, TsTimestampFn, UrlStringFilter,
     },
-    util::{GitsyError, GitsyErrorKind, VERBOSITY},
+    util::{sanitize_path_component, GitsyError, GitsyErrorKind, VERBOSITY},
 };
 use chrono::{DateTime, Local};
 use git2::{Error, Repository};
@@ -43,7 +43,7 @@ use std::time::Instant;
 use tera::{Context, Tera};
 
 #[cfg(feature = "markdown")]
-use pulldown_cmark::{html, Options, Parser as MdParser};
+use pulldown_cmark::{html, Event, Options, Parser as MdParser, Tag};
 
 #[cfg(any(feature = "highlight", feature = "highlight_fast"))]
 use syntect::{
@@ -77,6 +77,117 @@ macro_rules! size_check_atomic {
             $action;
         }
     };
+}
+
+/// Maps the relative links and images of a README to pages and raw copies
+/// of the branch tree.  A text file links to its file page, a directory to
+/// its dir page, and an image or a binary file to a raw copy of its blob,
+/// written next to its file page as HASH.EXT.
+#[cfg_attr(not(feature = "markdown"), allow(dead_code))]
+struct ReadmeLinks<'a> {
+    outputs: &'a GitsySettingsOutputs,
+    repo: &'a GitRepo,
+    readme_dir: Vec<&'a str>,
+    root_url: String,
+}
+
+/// A blob that a README references, and the path of its raw copy.
+#[cfg_attr(not(feature = "markdown"), allow(dead_code))]
+struct RawCopy {
+    blob_id: String,
+    path: PathBuf,
+}
+
+#[cfg_attr(not(feature = "markdown"), allow(dead_code))]
+impl<'a> ReadmeLinks<'a> {
+    fn url(&self, path: &Path) -> String {
+        format!("{}/{}", self.root_url, self.outputs.to_relative(&path))
+    }
+
+    /// The new URL for a link or image destination, and the raw copy it
+    /// needs.  None leaves the destination unchanged.
+    fn rewrite(&self, dest: &str, is_image: bool) -> Option<(String, Option<RawCopy>)> {
+        let has_scheme = dest
+            .split_once(':')
+            .map(|(s, _)| {
+                s.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+            })
+            .unwrap_or(false);
+        if dest.is_empty() || dest.starts_with('#') || dest.starts_with('/') || has_scheme {
+            return None;
+        }
+        let (target, anchor) = match dest.split_once('#') {
+            Some((target, anchor)) => (target, format!("#{}", anchor)),
+            None => (dest, String::new()),
+        };
+        let mut segments = self.readme_dir.clone();
+        for segment in target.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if segments.pop().is_none() {
+                        error!("Warning: README link leaves the repository, left unchanged: {}", dest);
+                        return None;
+                    }
+                }
+                _ => segments.push(segment),
+            }
+        }
+        let path = segments.join("/");
+        let file = match self.repo.all_files.iter().find(|f| f.path == path) {
+            Some(file) if !path.is_empty() => file,
+            _ => {
+                error!("Warning: README link target not found, left unchanged: {}", dest);
+                return None;
+            }
+        };
+        let page = match file.kind.as_str() {
+            "dir" => self.outputs.dir(Some(self.repo), Some(file)),
+            "file" => self.outputs.file(Some(self.repo), Some(file)),
+            _ => vec![],
+        };
+        let page = match page.first() {
+            Some((_, page)) => page.clone(),
+            None => {
+                error!("Warning: README link target has no output page, left unchanged: {}", dest);
+                return None;
+            }
+        };
+        let extension = Path::new(&path).extension().map(|x| sanitize_path_component(&x.to_string_lossy()));
+        let is_html = extension.as_deref().map(|x| x.eq_ignore_ascii_case("html")).unwrap_or(false);
+        if file.kind == "file" && (is_image || file.is_binary) && !is_html {
+            let name = match &extension {
+                Some(x) if !x.is_empty() => format!("{}.{}", file.id, x),
+                _ => file.id.clone(),
+            };
+            let raw = page.with_file_name(name);
+            let url = format!("{}{}", self.url(&raw), anchor);
+            return Some((url, Some(RawCopy { blob_id: file.id.clone(), path: raw })));
+        }
+        Some((format!("{}{}", self.url(&page), anchor), None))
+    }
+
+    fn write_raw_copies(&self, repo: &Repository, raw_copies: &[RawCopy]) {
+        for raw in raw_copies {
+            if raw.path.exists() {
+                continue;
+            }
+            assert!(
+                self.outputs.assert_valid(&raw.path),
+                "ERROR: attempted to write invalid path: {}",
+                raw.path.display()
+            );
+            let written = git2::Oid::from_str(&raw.blob_id)
+                .and_then(|id| repo.find_blob(id))
+                .map_err(|e| e.to_string())
+                .and_then(|blob| std::fs::write(&raw.path, blob.content()).map_err(|e| e.to_string()));
+            match written {
+                Ok(_) => louder!(" - wrote raw copy: {}", raw.path.display()),
+                Err(e) => error!("Warning: failed to write raw copy {}: {}", raw.path.display(), e),
+            }
+        }
+    }
 }
 
 pub struct GitsyGenerator {
@@ -235,15 +346,47 @@ impl GitsyGenerator {
         Ok(repo_path)
     }
 
+    fn readme_links<'a>(&'a self, parsed_repo: &'a GitRepo, readme: &'a GitFile) -> ReadmeLinks<'a> {
+        let root_url = match &self.settings.site_url {
+            Some(site_url) => site_url.trim_end_matches('/').to_string(),
+            None => self.settings.outputs.output_dir().to_string_lossy().to_string(),
+        };
+        let mut readme_dir: Vec<&str> = readme.path.split('/').collect();
+        readme_dir.pop();
+        ReadmeLinks {
+            outputs: &self.settings.outputs,
+            repo: parsed_repo,
+            readme_dir,
+            root_url,
+        }
+    }
+
     #[cfg(feature = "markdown")]
-    fn parse_markdown(contents: &str) -> String {
+    fn parse_markdown(contents: &str, readme_links: Option<&ReadmeLinks>) -> (String, Vec<RawCopy>) {
         let mut options = Options::empty();
         options.insert(Options::ENABLE_STRIKETHROUGH);
         options.insert(Options::ENABLE_TABLES);
-        let parser = MdParser::new_ext(contents, options);
+        let mut raw_copies: Vec<RawCopy> = vec![];
+        let parser = MdParser::new_ext(contents, options).map(|event| match (readme_links, event) {
+            (Some(links), Event::Start(Tag::Link(kind, dest, title))) => match links.rewrite(&dest, false) {
+                Some((url, raw)) => {
+                    raw_copies.extend(raw);
+                    Event::Start(Tag::Link(kind, url.into(), title))
+                }
+                None => Event::Start(Tag::Link(kind, dest, title)),
+            },
+            (Some(links), Event::Start(Tag::Image(kind, dest, title))) => match links.rewrite(&dest, true) {
+                Some((url, raw)) => {
+                    raw_copies.extend(raw);
+                    Event::Start(Tag::Image(kind, url.into(), title))
+                }
+                None => Event::Start(Tag::Image(kind, dest, title)),
+            },
+            (_, event) => event,
+        });
         let mut html_output: String = String::with_capacity(contents.len() * 3 / 2);
         html::push_html(&mut html_output, parser);
-        html_output
+        (html_output, raw_copies)
     }
 
     #[cfg(any(feature = "highlight", feature = "highlight_fast"))]
@@ -268,7 +411,13 @@ impl GitsyGenerator {
         html_generator.finalize()
     }
 
-    fn fill_file_contents(repo: &Repository, file: &GitFile, settings: &GitsySettingsRepo) -> Result<GitFile, Error> {
+    #[cfg_attr(not(feature = "markdown"), allow(unused_variables))]
+    fn fill_file_contents(
+        repo: &Repository,
+        file: &GitFile,
+        settings: &GitsySettingsRepo,
+        readme_links: Option<&ReadmeLinks>,
+    ) -> Result<GitFile, Error> {
         let mut file = file.clone();
         if file.kind == "file" {
             let blob = repo.find_blob(git2::Oid::from_str(&file.id)?)?;
@@ -280,8 +429,11 @@ impl GitsyGenerator {
                         #[cfg(feature = "markdown")]
                         Some(x) if settings.render_markdown.unwrap_or(false) && x == "md" => {
                             loudest!(" - rendering Markdown in {}", path.display());
-                            let (cstr, rendered, pre) = (GitsyGenerator::parse_markdown(&cstr), true, false);
-                            (cstr, rendered, pre)
+                            let (cstr, raw_copies) = GitsyGenerator::parse_markdown(&cstr, readme_links);
+                            if let Some(links) = readme_links {
+                                links.write_raw_copies(repo, &raw_copies);
+                            }
+                            (cstr, true, false)
                         }
                         #[cfg(any(feature = "highlight", feature = "highlight_fast"))]
                         Some(x) if settings.syntax_highlight.unwrap_or(false) => {
@@ -867,10 +1019,18 @@ impl GitsyGenerator {
                         self.total_bytes.load(Ordering::SeqCst),
                         return None
                     );
+                    let is_readme = repo_desc
+                        .readme_files
+                        .as_ref()
+                        .map(|readmes| readmes.iter().any(|r| r == &file.path))
+                        .unwrap_or(false);
+                    let readme_links = match is_readme {
+                        true => Some(self.readme_links(parsed_repo, file)),
+                        false => None,
+                    };
                     let file = match file.size < repo_desc.limit_file_size.unwrap_or(usize::MAX) {
-                        true => {
-                            GitsyGenerator::fill_file_contents(&repo, &file, &repo_desc).expect("Failed to parse file.")
-                        }
+                        true => GitsyGenerator::fill_file_contents(&repo, &file, &repo_desc, readme_links.as_ref())
+                            .expect("Failed to parse file."),
                         false => (*file).clone(),
                     };
                     ctx.try_insert("file", &file)
@@ -1099,8 +1259,9 @@ impl GitsyGenerator {
             for readme in readmes {
                 if let Some(file) = parsed_repo.root_files.iter().filter(|x| &x.name == readme).next() {
                     louder!(" - found readme file: {}", file.name);
-                    let file =
-                        GitsyGenerator::fill_file_contents(&repo, &file, &repo_desc).expect("Failed to parse file.");
+                    let readme_links = self.readme_links(&parsed_repo, file);
+                    let file = GitsyGenerator::fill_file_contents(&repo, &file, &repo_desc, Some(&readme_links))
+                        .expect("Failed to parse file.");
                     local_ctx.insert("readme", &file);
                     break;
                 }
@@ -1398,5 +1559,194 @@ templates = [{{ template = "summary.html", output = "%REPO%/index.html", kind = 
             "summary page lacks rendered README: {:?}",
             summary
         );
+    }
+
+    #[cfg(feature = "markdown")]
+    const LINKS_README: &str = "\
+[guide](docs/guide.md#setup)
+[docs](./docs)
+![logo](./img/logo.png)
+![page](page.html)
+[missing](nope.txt)
+[escape](../outside.txt)
+";
+
+    /// A rendered site for a repo whose README holds relative links and images.
+    #[cfg(feature = "markdown")]
+    struct LinkSite {
+        root: PathBuf,
+        out: PathBuf,
+        repo: Repository,
+    }
+
+    #[cfg(feature = "markdown")]
+    impl LinkSite {
+        fn render(test_name: &str) -> LinkSite {
+            let root = std::env::temp_dir().join(format!("itsy-gitsy-{}-{}", test_name, std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let (repo_dir, template_dir, out) = (root.join("repo"), root.join("templates"), root.join("out"));
+            for dir in [&repo_dir, &template_dir, &out] {
+                fs::create_dir_all(dir).expect("create test dir");
+            }
+            let files: &[(&str, &[u8])] = &[
+                ("README.md", LINKS_README.as_bytes()),
+                ("docs/guide.md", b"# Guide\n"),
+                ("img/logo.png", b"\x89PNG\r\n\x1a\n\0logo-bytes"),
+                ("img/unused.png", b"\x89PNG\r\n\x1a\n\0unused-bytes"),
+                ("page.html", b"<p>page</p>\n"),
+            ];
+            for (path, contents) in files {
+                let path = repo_dir.join(path);
+                fs::create_dir_all(path.parent().unwrap()).expect("create repo dir");
+                fs::write(path, contents).expect("write repo file");
+            }
+            let repo = Repository::init(&repo_dir).expect("init test repo");
+            let mut index = repo.index().expect("index");
+            index
+                .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+                .expect("add files");
+            let tree = repo.find_tree(index.write_tree().expect("write tree")).expect("find tree");
+            let sig = git2::Signature::now("Test", "test@example.com").expect("signature");
+            repo.commit(Some("refs/heads/main"), &sig, &sig, "add files", &tree, &[])
+                .expect("commit files");
+            drop(tree);
+
+            for (name, body) in [
+                ("summary.html", "{{ readme.contents | safe }}"),
+                ("file.html", "FILEPAGE {{ file.path }}\n{% if file.contents_safe %}{{ file.contents | safe }}{% endif %}"),
+                ("dir.html", "DIRPAGE {{ dir.path }}"),
+            ] {
+                fs::write(template_dir.join(name), body).expect("write template");
+            }
+            let config = format!(
+                r#"
+site_url = "https://example.test/"
+render_markdown = true
+[gitsy_outputs]
+output_root = "{out}"
+template_root = "{tmpl}"
+templates = [
+  {{ template = "summary.html", output = "%REPO%/index.html", kind = "summary" }},
+  {{ template = "file.html", output = "%REPO%/file/%ID%.html", kind = "file" }},
+  {{ template = "dir.html", output = "%REPO%/dir/%ID%.html", kind = "dir" }},
+]
+"#,
+                out = out.display(),
+                tmpl = template_dir.display(),
+            );
+            let settings: GitsySettings = toml::from_str(&config).expect("parse test config");
+            let mut repo_descriptions = GitsyRepoDescriptions::new();
+            repo_descriptions.insert(GitsySettingsRepo {
+                path: repo_dir.clone(),
+                name: Some("demo".into()),
+                branch: Some("main".into()),
+                readme_files: Some(vec!["README.md".into()]),
+                render_markdown: Some(true),
+                ..Default::default()
+            });
+            GitsyGenerator::new(GitsyCli::default(), settings, repo_descriptions)
+                .generate()
+                .expect("generate site");
+            LinkSite { root, out, repo }
+        }
+
+        /// The git object id of PATH on main, read from the test repo.
+        fn id(&self, path: &str) -> String {
+            let tree = self.repo.revparse_single("main").unwrap().peel_to_tree().unwrap();
+            tree.get_path(Path::new(path)).expect("path on main").id().to_string()
+        }
+
+        fn summary(&self) -> String {
+            fs::read_to_string(self.out.join("demo/index.html")).expect("read summary page")
+        }
+
+        fn readme_page(&self) -> String {
+            fs::read_to_string(self.out.join(format!("demo/file/{}.html", self.id("README.md")))).expect("read README page")
+        }
+    }
+
+    #[cfg(feature = "markdown")]
+    impl Drop for LinkSite {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn readme_text_link_points_to_file_page_and_keeps_anchor() {
+        let site = LinkSite::render("readme-text-link");
+        let href = format!(
+            r#"<a href="https://example.test/demo/file/{}.html#setup">guide</a>"#,
+            site.id("docs/guide.md")
+        );
+        assert!(site.summary().contains(&href), "summary: {}", site.summary());
+        assert!(site.readme_page().contains(&href), "README page: {}", site.readme_page());
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn readme_directory_link_points_to_dir_page() {
+        let site = LinkSite::render("readme-dir-link");
+        let href = format!(r#"<a href="https://example.test/demo/dir/{}.html">docs</a>"#, site.id("docs"));
+        assert!(site.summary().contains(&href), "summary: {}", site.summary());
+        assert!(site.readme_page().contains(&href), "README page: {}", site.readme_page());
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn readme_image_points_to_raw_copy_with_blob_bytes() {
+        let site = LinkSite::render("readme-image");
+        let logo = site.id("img/logo.png");
+        let src = format!(r#"<img src="https://example.test/demo/file/{}.png" alt="logo" />"#, logo);
+        assert!(site.summary().contains(&src), "summary: {}", site.summary());
+        assert!(site.readme_page().contains(&src), "README page: {}", site.readme_page());
+        let raw = fs::read(site.out.join(format!("demo/file/{}.png", logo))).expect("read raw copy");
+        assert_eq!(raw, b"\x89PNG\r\n\x1a\n\0logo-bytes");
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn readme_link_to_missing_file_stays_unchanged() {
+        let site = LinkSite::render("readme-missing-link");
+        assert!(
+            site.summary().contains(r#"<a href="nope.txt">missing</a>"#),
+            "summary: {}",
+            site.summary()
+        );
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn readme_link_out_of_repo_stays_unchanged() {
+        let site = LinkSite::render("readme-escape-link");
+        assert!(
+            site.summary().contains(r#"<a href="../outside.txt">escape</a>"#),
+            "summary: {}",
+            site.summary()
+        );
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn raw_copies_never_end_in_html_and_exist_only_for_referenced_blobs() {
+        let site = LinkSite::render("readme-raw-copies");
+        let page = site.id("page.html");
+        let src = format!(r#"<img src="https://example.test/demo/file/{}.html" alt="page" />"#, page);
+        assert!(site.summary().contains(&src), "summary: {}", site.summary());
+        let page_html = fs::read_to_string(site.out.join(format!("demo/file/{}.html", page))).expect("read page");
+        assert!(page_html.starts_with("FILEPAGE page.html"), "page.html was overwritten: {}", page_html);
+
+        // A raw copy is named after a blob hash; every other name in file/
+        // is a file page (HASH.html), syntax.css or the README copy.
+        let raw_copies: Vec<String> = fs::read_dir(site.out.join("demo/file"))
+            .expect("list file dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.len() >= 40 && n[..40].chars().all(|c| c.is_ascii_hexdigit()))
+            .filter(|n| !n.ends_with(".html"))
+            .collect();
+        assert_eq!(raw_copies, vec![format!("{}.png", site.id("img/logo.png"))]);
+        let unused = site.id("img/unused.png");
+        assert!(!raw_copies.iter().any(|n| n.starts_with(&unused)));
     }
 }
