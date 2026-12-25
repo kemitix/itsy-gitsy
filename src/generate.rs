@@ -1099,7 +1099,7 @@ impl GitsyGenerator {
             for readme in readmes {
                 if let Some(file) = parsed_repo.root_files.iter().filter(|x| &x.name == readme).next() {
                     louder!(" - found readme file: {}", file.name);
-                    let _ =
+                    let file =
                         GitsyGenerator::fill_file_contents(&repo, &file, &repo_desc).expect("Failed to parse file.");
                     local_ctx.insert("readme", &file);
                     break;
@@ -1330,5 +1330,73 @@ impl GitsyGenerator {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn commit_readme_on_branch(repo_dir: &Path, branch: &str, readme: &str) {
+        let repo = Repository::init(repo_dir).expect("init test repo");
+        let blob = repo.blob(readme.as_bytes()).expect("write README blob");
+        let mut tree = repo.treebuilder(None).expect("tree builder");
+        tree.insert("README.md", blob, 0o100644).expect("add README to tree");
+        let tree = repo.find_tree(tree.write().expect("write tree")).expect("find tree");
+        let sig = git2::Signature::now("Test", "test@example.com").expect("signature");
+        repo.commit(Some(&format!("refs/heads/{}", branch)), &sig, &sig, "add README", &tree, &[])
+            .expect("commit README");
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn summary_page_renders_readme_of_configured_branch() {
+        let root = std::env::temp_dir().join(format!("itsy-gitsy-readme-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (repo_dir, template_dir, output_dir) = (root.join("repo"), root.join("templates"), root.join("out"));
+        for dir in [&repo_dir, &template_dir, &output_dir] {
+            fs::create_dir_all(dir).expect("create test dir");
+        }
+        commit_readme_on_branch(&repo_dir, "main", "# Hello from main\n");
+        fs::write(
+            template_dir.join("summary.html"),
+            "{% if readme.contents %}{{ readme.contents | safe }}{% endif %}",
+        )
+        .expect("write summary template");
+
+        let config = format!(
+            r#"
+render_markdown = true
+[gitsy_outputs]
+output_root = "{out}"
+template_root = "{tmpl}"
+templates = [{{ template = "summary.html", output = "%REPO%/index.html", kind = "summary" }}]
+"#,
+            out = output_dir.display(),
+            tmpl = template_dir.display(),
+        );
+        let settings: GitsySettings = toml::from_str(&config).expect("parse test config");
+        let mut repo_descriptions = GitsyRepoDescriptions::new();
+        repo_descriptions.insert(GitsySettingsRepo {
+            path: repo_dir.clone(),
+            name: Some("demo".into()),
+            branch: Some("main".into()),
+            readme_files: Some(vec!["README.md".into()]),
+            render_markdown: Some(true),
+            ..Default::default()
+        });
+
+        GitsyGenerator::new(GitsyCli::default(), settings, repo_descriptions)
+            .generate()
+            .expect("generate site");
+
+        let summary = fs::read_to_string(output_dir.join("demo/index.html")).expect("read summary page");
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            summary.contains("<h1>Hello from main</h1>"),
+            "summary page lacks rendered README: {:?}",
+            summary
+        );
     }
 }
